@@ -26,6 +26,17 @@ EARTH_MASS_JUPITER = 317.83
 EARTH_RADIUS_JUPITER = 0.08921
 
 
+def _validated_radius(radius_m):
+    if np.ma.is_masked(radius_m):
+        raise ValueError("radius_m must not contain masked values")
+    if np.iscomplexobj(radius_m):
+        raise ValueError("radius_m must contain real values")
+    radius = np.asarray(radius_m, dtype=float)
+    if not np.isfinite(radius).all() or np.any(radius < 0.0):
+        raise ValueError("radius_m must contain finite nonnegative values")
+    return radius
+
+
 @dataclass(frozen=True)
 class BodyLayer:
     """A spherical shell specified by enclosed radial and mass fractions."""
@@ -63,7 +74,7 @@ class CelestialBody:
             raise ValueError("at least one radial layer is required")
         outer = np.array([layer.outer_radius_fraction for layer in self.layers])
         fractions = np.array([layer.mass_fraction for layer in self.layers])
-        if np.any(np.diff(outer) <= 0.0) or not np.isclose(outer[-1], 1.0):
+        if np.any(np.diff(outer) <= 0.0) or outer[-1] != 1.0:
             raise ValueError("layer outer radii must increase and end at one body radius")
         if not np.isclose(fractions.sum(), 1.0, rtol=0.0, atol=1e-8):
             raise ValueError("layer mass fractions must sum to one")
@@ -93,27 +104,24 @@ class CelestialBody:
         return G * self.mass_kg / self.radius_m**2
 
     def density_kg_m3(self, radius_m: float | np.ndarray) -> float | np.ndarray:
-        radius = np.asarray(radius_m, dtype=float)
-        if not np.isfinite(radius).all() or np.any(radius < 0.0):
-            raise ValueError("radius_m must contain finite nonnegative values")
+        radius = _validated_radius(radius_m)
         edges, _, _, densities = self._shell_geometry
         index = np.searchsorted(edges[1:], np.minimum(radius, self.radius_m), side="left")
         result = np.where(radius <= self.radius_m, densities[np.minimum(index, len(densities) - 1)], 0.0)
         return float(result) if result.ndim == 0 else result
 
     def layer_index(self, radius_m: float) -> int:
-        if not np.isfinite(radius_m) or radius_m < 0.0 or radius_m > self.radius_m:
+        radius = _validated_radius(radius_m)
+        if radius.ndim != 0 or radius > self.radius_m:
             raise ValueError("radius_m must lie inside the body")
-        return int(min(np.searchsorted(self._shell_geometry[0][1:], radius_m, side="left"),
+        return int(min(np.searchsorted(self._shell_geometry[0][1:], radius, side="left"),
                        len(self.layers) - 1))
 
     def composition_at(self, radius_m: float) -> tuple[NuclearSpecies, ...]:
         return self.layers[self.layer_index(radius_m)].composition
 
     def enclosed_mass_kg(self, radius_m: float | np.ndarray) -> float | np.ndarray:
-        radius = np.asarray(radius_m, dtype=float)
-        if not np.isfinite(radius).all() or np.any(radius < 0.0):
-            raise ValueError("radius_m must contain finite nonnegative values")
+        radius = _validated_radius(radius_m)
         clipped = np.minimum(radius, self.radius_m)
         edges, masses, volumes, densities = self._shell_geometry
         enclosed = np.zeros_like(clipped)
@@ -126,9 +134,7 @@ class CelestialBody:
     def potential_j_kg(self, radius_m: float | np.ndarray) -> float | np.ndarray:
         """Return gravitational potential per unit mass with zero at infinity."""
 
-        radius = np.asarray(radius_m, dtype=float)
-        if not np.isfinite(radius).all() or np.any(radius < 0.0):
-            raise ValueError("radius_m must contain finite nonnegative values")
+        radius = _validated_radius(radius_m)
         interior_radius = np.minimum(radius, self.radius_m)
         integral = np.zeros_like(interior_radius)
         edges, shell_masses, _, densities = self._shell_geometry

@@ -1,7 +1,5 @@
 # Gordion
 
-The package takes its name from [Gordion](https://en.wikipedia.org/wiki/Gordion), the ancient Phrygian capital in central Anatolia associated with the Gordian-knot tradition. This Gordion follows how gravity and collisions change dark-matter trajectories and lead to capture.
-
 Capturing dark matter can take many collisions, and the motion after each one
 matters. Gordion calculates capture across interaction regimes and samples the
 resulting phase space in modeled celestial bodies. Its capture model follows the
@@ -21,6 +19,10 @@ piecewise-uniform layers. Exoplanets use two-layer iron-core/silicate-mantle
 models, with core density chosen to match the catalog mass and radius. These
 profiles make the assumed interiors explicit. Mass and radius alone leave a
 planet's interior structure underdetermined.
+Body-profile radii must be real, finite, nonnegative, and unmasked. Layer and
+composition lookups additionally require a scalar radius inside the body.
+The outermost layer must end at exactly one body radius so the density, mass,
+and potential profiles share the same surface.
 
 `CaptureModel` accepts one bulk composition and calculates the corresponding
 capture rate. `CelestialBody` retains radial layers for the trajectory
@@ -75,7 +77,27 @@ Python and otherwise inherit an enclosing TDpy `plot_style()` theme.
 
 The NASA Exoplanet Archive table downloads on the first run and is cached under
 `data/`. Use `--offline` to rerun from that snapshot or `--refresh` to retrieve
-the current table. Choose `--mode solar`, `--mode exoplanets`, `--mode cmf`, or
+the current table. A refresh checks the required, nonduplicated columns, at least
+one usable planet, and nonblank unique names for retained rows before replacing
+the cache.
+Duplicate comparison ignores leading and trailing whitespace but remains
+case-sensitive. Returned records retain the original name text.
+Strict CSV parsing rejects incomplete quoted records, and every row must have
+the header's number of fields. Explicit blank optional values remain supported.
+Parsing failures leave the retained cache unchanged.
+New downloads include NASA's `pl_bmassjlim` and `pl_radjlim` columns. Rows with
+nonzero mass or radius limit flags are excluded from model inputs. The returned
+`mass_limit_flag` and `radius_limit_flag` fields preserve known zero flags or
+`None` when metadata is absent. Legacy snapshots without these columns remain
+readable, but their limit status is unknown and their contents are not silently
+reclassified as measurements. See the
+[NASA column definitions](https://exoplanetarchive.ipac.caltech.edu/docs/API_PS_columns.html).
+Downloads also include `pl_orbperlim` and `st_masslim`. Known period or host-mass
+limits become `None` rather than exact orbital inputs, while their flags remain
+in `period_limit_flag` and `host_mass_limit_flag`. The phase-space example adds
+no orbital-speed contribution when either input is unavailable. Missing legacy
+flags remain unknown.
+This does not establish that a response is complete. Choose `--mode solar`, `--mode exoplanets`, `--mode cmf`, or
 `--mode lagrange` to run one part at a time. Timestamped figures go to
 `examples/planetary_phase_space/visuals/`. Capture summaries and the catalog's
 6D samples stay under the ignored `data/planetary_phase_space/` directory.
@@ -106,6 +128,14 @@ population under constant capture and s-wave annihilation, with evaporation
 omitted. The caller supplies the effective annihilation coefficient and its
 spatial interpretation. Photon and neutrino spectra require annihilation yields
 and transport models.
+The calculation uses the analytic short-time limit when the equilibrium
+population would overflow, and avoids squaring that population to obtain the
+annihilation rate.
+Capture rate, annihilation coefficient, and age must be finite, nonnegative,
+unmasked real inputs. Complex values are rejected before arithmetic. In the
+no-annihilation limit, integer inputs are converted to floating point before
+multiplication so a large population cannot wrap to zero. A population beyond
+the floating-point range remains `inf`.
 
 By default, the Solar System run samples 512 unbound velocities and follows
 128 scattering trajectories per body. The catalog sweep samples 12 phase-space
@@ -189,3 +219,7 @@ Reference: Leane & Smirnov (2023), *Dark Matter Capture in Celestial Objects:
 Treatment Across Kinematic and Interaction Regimes*,
 [arXiv:2309.00669](https://arxiv.org/abs/2309.00669). Asteria v1.0 is
 [CC-BY 4.0 on Zenodo](https://doi.org/10.5281/zenodo.8150110).
+
+## Name
+
+The package takes its name from [Gordion](https://en.wikipedia.org/wiki/Gordion), the ancient Phrygian capital in central Anatolia associated with the Gordian-knot tradition. This Gordion follows how gravity and collisions change dark-matter trajectories and lead to capture.

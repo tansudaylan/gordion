@@ -30,26 +30,34 @@ def evolve_capture_annihilation(
     """
 
     values = (capture_rate_per_second, annihilation_coefficient_per_second, age_s)
+    if any(np.ma.is_masked(value) or np.iscomplexobj(value) for value in values):
+        raise ValueError("capture rate, annihilation coefficient, and age must be unmasked real values")
     if not np.isfinite(values).all() or min(values) < 0.0:
         raise ValueError(
             "capture rate, annihilation coefficient, and age must be finite and nonnegative"
         )
     if capture_rate_per_second == 0.0 or annihilation_coefficient_per_second == 0.0:
-        captured_particles = capture_rate_per_second * age_s  # [particles]
+        with np.errstate(over='ignore', under='ignore'):
+            captured_particles = float(capture_rate_per_second) * float(age_s)  # [particles]
         return AnnihilationHistory(captured_particles, 0.0, 0.0, float("inf"))
 
-    equilibration_timescale_s = 1.0 / np.sqrt(
-        capture_rate_per_second * annihilation_coefficient_per_second
-    )  # [s]
-    equilibrium_population = np.sqrt(
-        capture_rate_per_second / annihilation_coefficient_per_second
-    )  # [particles]
-    time_factor = np.tanh(age_s / equilibration_timescale_s)
-    captured_particles = equilibrium_population * time_factor
-    equilibrium_fraction = float(time_factor**2)
-    annihilation_rate_per_second = (
-        0.5 * annihilation_coefficient_per_second * captured_particles**2
-    )  # [s^-1]
+    capture_root = np.sqrt(capture_rate_per_second)
+    annihilation_root = np.sqrt(annihilation_coefficient_per_second)
+    with np.errstate(over='ignore', under='ignore'):
+        equilibration_rate = capture_root * annihilation_root  # [s^-1]
+        equilibration_timescale_s = 1.0 / equilibration_rate  # [s]
+        scaled_age = age_s * equilibration_rate
+        time_factor = np.tanh(scaled_age)
+        if scaled_age < 1.0:
+            ratio = 1.0 if scaled_age == 0.0 else time_factor / scaled_age
+            captured_particles = ((capture_rate_per_second * age_s) * ratio if age_s <= 1.0
+                                  else capture_rate_per_second * (age_s * ratio))
+        else:
+            captured_particles = (capture_root * time_factor) / annihilation_root
+        equilibrium_fraction = float(time_factor * time_factor)
+        annihilation_rate_per_second = (
+            0.5 * capture_rate_per_second * time_factor * time_factor
+        )  # [s^-1]
     return AnnihilationHistory(
         float(captured_particles),
         float(annihilation_rate_per_second),

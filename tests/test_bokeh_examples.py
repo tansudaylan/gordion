@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tdpy.verbosity import print
 
 
 pytest.importorskip("bokeh")

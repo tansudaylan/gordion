@@ -50,6 +50,132 @@ def test_capture_annihilation_without_annihilation_has_linear_growth():
     assert np.isinf(result.equilibration_timescale_s)
 
 
+@pytest.mark.parametrize('capture,age', [
+    (np.int64(2**62), np.int64(4)),
+    (np.uint64(2**63), np.uint64(4)),
+])
+def test_capture_annihilation_linear_growth_avoids_integer_wraparound(capture, age):
+    expected = float(int(capture) * int(age))  # [particles]
+    with np.errstate(all='raise'):
+        result = evolve_capture_annihilation(capture, 0.0, age)
+    assert result.captured_particles == expected
+    assert result.annihilation_rate_per_second == 0.0
+
+
+def test_capture_annihilation_linear_growth_returns_unrepresentable_limit():
+    with np.errstate(all='raise'):
+        result = evolve_capture_annihilation(np.float64(1e308), np.float64(0.0), np.float64(2.0))
+
+    assert np.isposinf(result.captured_particles)
+    assert result.annihilation_rate_per_second == 0.0
+    assert result.equilibrium_fraction == 0.0
+    assert np.isposinf(result.equilibration_timescale_s)
+
+
+@pytest.mark.parametrize('capture,coefficient,age', [
+    (1e200, 1e-200, 1.0),
+    (1e-200, 1e-200, 1e200),
+    (1e200, 1e200, 1e-200),
+    (1e308, 2.5e-309, 1.99),
+    (1e308, 2.5e-309, 2.0),
+    (1e308, 2.5e-309, 2.1),
+    (1e308, 2.5e-309, 3.0),
+    (np.finfo(float).smallest_subnormal, np.finfo(float).smallest_subnormal, 1e308),
+])
+def test_capture_annihilation_retains_representable_extreme_results(capture, coefficient, age):
+    with localcontext() as context:
+        context.prec = 100
+        capture_decimal = Decimal.from_float(capture)
+        coefficient_decimal = Decimal.from_float(coefficient)
+        age_decimal = Decimal.from_float(age)
+        rate = (capture_decimal * coefficient_decimal).sqrt()
+        exponential = (2 * age_decimal * rate).exp()
+        factor = (exponential - 1) / (exponential + 1)
+        expected_population = float((capture_decimal / coefficient_decimal).sqrt() * factor)
+        expected_fraction = float(factor * factor)
+        expected_rate = float(Decimal('0.5') * capture_decimal * factor * factor)
+        expected_timescale = float(1 / rate)
+
+    with np.errstate(all='raise'):
+        result = evolve_capture_annihilation(capture, coefficient, age)
+
+    assert result.captured_particles == pytest.approx(expected_population, rel=1e-14, abs=0.0)
+    assert result.equilibrium_fraction == pytest.approx(expected_fraction, rel=1e-14, abs=0.0)
+    assert result.annihilation_rate_per_second == pytest.approx(expected_rate, rel=1e-14, abs=0.0)
+    assert result.equilibration_timescale_s == pytest.approx(expected_timescale, rel=1e-14, abs=0.0)
+
+
+@pytest.mark.parametrize('age', [0.0, 1e-308])
+def test_capture_annihilation_short_time_with_large_equilibrium_population(age):
+    capture = 1e308  # [s^-1]
+    coefficient = 1e-320  # [s^-1]
+    with localcontext() as context:
+        context.prec = 700
+        capture_decimal = Decimal.from_float(capture)
+        coefficient_decimal = Decimal.from_float(coefficient)
+        rate = (capture_decimal * coefficient_decimal).sqrt()
+        exponential = (2 * Decimal.from_float(age) * rate).exp()
+        factor = (exponential - 1) / (exponential + 1)
+        expected_population = float((capture_decimal / coefficient_decimal).sqrt() * factor)
+        expected_rate = float(Decimal('0.5') * capture_decimal * factor * factor)
+        expected_timescale = float(1 / rate)
+
+    with np.errstate(all='raise'):
+        result = evolve_capture_annihilation(capture, coefficient, age)
+
+    assert result.captured_particles == pytest.approx(expected_population, rel=1e-14, abs=0.0)
+    assert result.annihilation_rate_per_second == expected_rate
+    assert result.equilibration_timescale_s == pytest.approx(expected_timescale, rel=1e-14)
+    assert result.equilibrium_fraction == 0.0
+
+
+@pytest.mark.parametrize('position', [0, 1, 2])
+@pytest.mark.parametrize('value', [np.ma.array(4.0, mask=True), np.complex128(4.0), 4.0 + 0.2j])
+def test_capture_annihilation_rejects_hidden_or_complex_inputs_before_math(monkeypatch, position, value):
+    parameters = [4.0, 0.25, 2.0]  # [s^-1, s^-1, s]
+    parameters[position] = value
+
+    def unexpected_math(*args, **kwargs):
+        pytest.fail('Invalid population inputs reached the evolution calculation')
+
+    monkeypatch.setattr(np, 'sqrt', unexpected_math)
+    with pytest.raises(ValueError, match='unmasked real'):
+        evolve_capture_annihilation(*parameters)
+
+
+@pytest.mark.parametrize('container', [float, np.float64, np.asarray, np.ma.array])
+@pytest.mark.parametrize('coefficient', [0.0, 0.25])
+def test_capture_annihilation_preserves_real_scalar_containers(container, coefficient):
+    parameters = [container(4.0), container(coefficient), container(2.0)]  # [s^-1, s^-1, s]
+    original_data = [np.ma.getdata(value).copy() for value in parameters]
+    original_masks = [np.ma.getmaskarray(value).copy() for value in parameters]
+    expected = evolve_capture_annihilation(4.0, coefficient, 2.0)
+    actual = evolve_capture_annihilation(*parameters)
+    assert actual == expected
+    for value, data, mask in zip(parameters, original_data, original_masks):
+        np.testing.assert_array_equal(np.ma.getdata(value), data)
+        np.testing.assert_array_equal(np.ma.getmaskarray(value), mask)
+
+
+def test_capture_annihilation_matches_original_formula_for_ordinary_inputs():
+    generator = np.random.default_rng(42)
+    for _ in range(100):
+        capture = 10.0 ** generator.uniform(-10.0, 10.0)  # [s^-1]
+        coefficient = 10.0 ** generator.uniform(-10.0, 10.0)  # [s^-1]
+        age = 10.0 ** generator.uniform(-8.0, 8.0)  # [s]
+        timescale = 1.0 / np.sqrt(capture * coefficient)  # [s]
+        factor = np.tanh(age / timescale)
+        population = np.sqrt(capture / coefficient) * factor
+        expected_rate = 0.5 * coefficient * population**2  # [s^-1]
+
+        result = evolve_capture_annihilation(capture, coefficient, age)
+
+        assert result.captured_particles == pytest.approx(population, rel=1e-13, abs=0.0)
+        assert result.annihilation_rate_per_second == pytest.approx(expected_rate, rel=1e-13, abs=0.0)
+        assert result.equilibrium_fraction == pytest.approx(factor**2, rel=1e-13, abs=0.0)
+        assert result.equilibration_timescale_s == pytest.approx(timescale, rel=1e-13, abs=0.0)
+
+
 @pytest.mark.parametrize(
     "parameters",
     ((-1.0, 1.0, 1.0), (1.0, -1.0, 1.0), (1.0, 1.0, -1.0),
