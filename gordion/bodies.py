@@ -9,21 +9,51 @@ from typing import Iterable
 
 import numpy as np
 
+from tdpy.astro import mean_earth_radius_m as _mean_earth_radius_m
+
+from tdpy.astro import nominal_solar_radius_m as _nominal_solar_radius_m
+from tdpy.astro import solar_mass_kg as _solar_mass_kg
+from tdpy.physical_constants import mean_jupiter_radius_m as _mean_jupiter_radius_m
+from tdpy.statistics import has_nonpositive_adjacent_difference
+
 from .capture import G, NuclearSpecies, _composition
 
 
-EARTH_MASS_KG = 5.9722e24  # [kg]
-EARTH_RADIUS_M = 6.3710e6  # [m]
+from tdpy.astro import earth_mass_kg as _earth_mass_kg
+
+
+EARTH_MASS_KG = _earth_mass_kg()  # [kg]
+EARTH_RADIUS_M = _mean_earth_radius_m()  # [m]
 MOON_MASS_KG = 7.342e22  # [kg]
 MOON_RADIUS_M = 1.7374e6  # [m]
 MARS_MASS_KG = 6.4171e23  # [kg]
 MARS_RADIUS_M = 3.3895e6  # [m]
-SUN_MASS_KG = 1.9885e30  # [kg]
-SUN_RADIUS_M = 6.957e8  # [m]
+SUN_MASS_KG = round(_solar_mass_kg(), -26)  # [kg]
+SUN_RADIUS_M = _nominal_solar_radius_m()  # [m]
 JUPITER_MASS_KG = 1.8981e27  # [kg]
-JUPITER_RADIUS_M = 6.9911e7  # [m]
+JUPITER_RADIUS_M = _mean_jupiter_radius_m()  # [m]
 EARTH_MASS_JUPITER = 317.83
 EARTH_RADIUS_JUPITER = 0.08921
+
+
+def earth_radii_per_jupiter(jupiter_radius_m, earth_radius_m):
+    """Return the Jupiter-to-Earth radius ratio for the supplied conventions."""
+    return jupiter_radius_m / earth_radius_m
+
+
+def asteria_jupiter_mass_kg():
+    """Return the Jupiter mass used for the Asteria comparison [kg]."""
+    return 1.898e27
+
+
+def asteria_jupiter_radius_m():
+    """Return the Jupiter radius used for the Asteria comparison [m]."""
+    return 7.0e7
+
+
+def jupiter_reference_orbit_au():
+    """Return the Jupiter orbital distance adopted for the Gordion examples [AU]."""
+    return 5.2044
 
 
 def _validated_radius(radius_m):
@@ -74,7 +104,7 @@ class CelestialBody:
             raise ValueError("at least one radial layer is required")
         outer = np.array([layer.outer_radius_fraction for layer in self.layers])
         fractions = np.array([layer.mass_fraction for layer in self.layers])
-        if np.any(np.diff(outer) <= 0.0) or outer[-1] != 1.0:
+        if has_nonpositive_adjacent_difference(outer) or outer[-1] != 1.0:
             raise ValueError("layer outer radii must increase and end at one body radius")
         if not np.isclose(fractions.sum(), 1.0, rtol=0.0, atol=1e-8):
             raise ValueError("layer mass fractions must sum to one")

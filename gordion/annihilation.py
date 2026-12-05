@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from tdpy.numerics import has_masked_or_complex_values
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ def evolve_capture_annihilation(
     """
 
     values = (capture_rate_per_second, annihilation_coefficient_per_second, age_s)
-    if any(np.ma.is_masked(value) or np.iscomplexobj(value) for value in values):
+    if any(has_masked_or_complex_values(value) for value in values):
         raise ValueError("capture rate, annihilation coefficient, and age must be unmasked real values")
     if not np.isfinite(values).all() or min(values) < 0.0:
         raise ValueError(

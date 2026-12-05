@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
 
@@ -15,8 +14,17 @@ matplotlib.use("agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.constants import astronomical_unit, day
 from tdpy.verbosity import print
 from tdpy.plotting import configure_plot_style, plot_style, themed_plot
+from tdpy.paths import utc_microsecond_timestamp
+from tdpy.statistics import scalar_percentiles
+from tdpy.dynamics import circular_orbital_speed
+
+from tdpy.astro import astronomical_unit_m
+
+from tdpy.exoplanet import semimajor_axis_from_gravitational_parameter as _semimajor_axis_kernel
+from tdpy.exoplanet import planetary_bulk_density
 
 from gordion.bodies import (
     EARTH_MASS_KG,
@@ -25,10 +33,12 @@ from gordion.bodies import (
     JUPITER_RADIUS_M,
     SUN_MASS_KG,
     CelestialBody,
+    earth_radii_per_jupiter,
+    jupiter_reference_orbit_au,
     solar_system_bodies,
     two_layer_exoplanet,
 )
-from gordion.capture import CaptureModel, G
+from gordion.capture import CaptureModel, G, reference_nucleon_mass_gev
 from gordion.catalog import ExoplanetRecord, fetch_confirmed_exoplanets
 from gordion.lagrange import BinarySystem, lagrange_points, sample_lagrange_phase_space
 from gordion.paths import get_data_path
@@ -41,12 +51,18 @@ from gordion.phase_space import (
 
 DM_MASS_GEV = 10.0  # [GeV]
 NUCLEON_SIGMA_CM2 = 1e-36  # [cm^2]
-NUCLEON_MASS_GEV = 0.94  # [GeV]
+NUCLEON_MASS_GEV = reference_nucleon_mass_gev()  # [GeV]
 HALO_DENSITY_GEV_CM3 = 0.4  # [GeV/cm^3]
 HALO_SPEED_M_S = 270000.0  # [m/s]
 LOCAL_STANDARD_OF_REST_M_S = 232000.0  # [m/s]
 EARTH_MASSES_PER_JUPITER = JUPITER_MASS_KG / EARTH_MASS_KG
-EARTH_RADII_PER_JUPITER = JUPITER_RADIUS_M / EARTH_RADIUS_M
+EARTH_RADII_PER_JUPITER = earth_radii_per_jupiter(JUPITER_RADIUS_M, EARTH_RADIUS_M)
+
+
+def _orbital_separation_m(period_days, total_mass_kg):
+    """Return the Keplerian semimajor axis in meters for a period in days."""
+    period_s = period_days * day
+    return _semimajor_axis_kernel(G * total_mass_kg, period_s)
 
 
 def _visual_directory() -> Path:
@@ -62,7 +78,7 @@ def _data_directory() -> Path:
 
 
 def _run_tag() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    return utc_microsecond_timestamp()
 
 
 @themed_plot
@@ -167,7 +183,7 @@ def _plot_solar_system(samples: int, transport_particles: int,
 def _catalog_body(record: ExoplanetRecord, cmf: float = 0.33) -> CelestialBody:
     mass_earth = record.mass_jupiter * EARTH_MASSES_PER_JUPITER
     radius_earth = record.radius_jupiter * EARTH_RADII_PER_JUPITER
-    bulk_density = mass_earth / radius_earth**3 * 5513.4  # [kg m^-3]
+    bulk_density = planetary_bulk_density(mass_earth, radius_earth) * 1000.0  # [kg m^-3]
     core_density = max(11000.0, 1.05 * cmf * bulk_density)  # [kg m^-3]
     return two_layer_exoplanet(record.name, mass_earth, radius_earth, cmf,
                                core_density_kg_m3=core_density)
@@ -194,16 +210,15 @@ def _plot_exoplanets(records: list[ExoplanetRecord], samples_per_planet: int,
         orbital_speed = 0.0
         if record.period_days is not None and record.host_mass_solar is not None:
             star_mass = record.host_mass_solar * SUN_MASS_KG
-            period_s = record.period_days * 86400.0  # [s]
-            semimajor_axis = (G * (star_mass + body.mass_kg) * period_s**2
-                              / (4.0 * np.pi**2)) ** (1.0 / 3.0)
-            orbital_speed = np.sqrt(G * (star_mass + body.mass_kg) / semimajor_axis)
+            semimajor_axis = _orbital_separation_m(record.period_days, star_mass + body.mass_kg)
+            orbital_speed = circular_orbital_speed(G * (star_mass + body.mass_kg), semimajor_axis)
         halo = _halo((LOCAL_STANDARD_OF_REST_M_S, orbital_speed, 0.0))
         samples = sample_unbound_phase_space(body, samples_per_planet, halo,
                                              seed=seed + index)
         speed = np.linalg.norm(samples.velocity_m_s, axis=1)
         mass_earth = record.mass_jupiter * EARTH_MASSES_PER_JUPITER
         radius_earth = record.radius_jupiter * EARTH_RADII_PER_JUPITER
+        speed_p16, speed_p84 = scalar_percentiles(speed, (16, 84))
         summary_rows.append({
             "planet": record.name,
             "host": record.host_name,
@@ -216,8 +231,8 @@ def _plot_exoplanets(records: list[ExoplanetRecord], samples_per_planet: int,
             "mean_density_kg_m3": body.mass_kg / (4.0 * np.pi * body.radius_m**3 / 3.0),
             "surface_escape_speed_km_s": body.escape_speed_m_s(body.radius_m) / 1000.0,
             "mean_interior_dm_speed_km_s": float(np.average(speed, weights=samples.weight) / 1000.0),
-            "p16_interior_dm_speed_km_s": float(np.percentile(speed, 16) / 1000.0),
-            "p84_interior_dm_speed_km_s": float(np.percentile(speed, 84) / 1000.0),
+            "p16_interior_dm_speed_km_s": float(speed_p16 / 1000.0),
+            "p84_interior_dm_speed_km_s": float(speed_p84 / 1000.0),
         })
         speed_all.extend(speed / 1000.0)
         for point, velocity, weight in zip(samples.position_m, samples.velocity_m_s, samples.weight):
@@ -404,8 +419,7 @@ def _catalog_lagrange_systems(records: list[ExoplanetRecord]) -> list[BinarySyst
             continue
         planet_mass_kg = record.mass_jupiter * JUPITER_MASS_KG
         star_mass_kg = record.host_mass_solar * SUN_MASS_KG
-        period_s = record.period_days * 86400.0  # [s]
-        separation = (G * (star_mass_kg + planet_mass_kg) * period_s**2 / (4.0 * np.pi**2)) ** (1.0 / 3.0)
+        separation = _orbital_separation_m(record.period_days, star_mass_kg + planet_mass_kg)
         selected.append(BinarySystem(star_mass_kg, planet_mass_kg, separation,
                                      record.host_name, record.name))
         used_hosts.add(record.host_name)
@@ -415,8 +429,8 @@ def _catalog_lagrange_systems(records: list[ExoplanetRecord]) -> list[BinarySyst
 @themed_plot
 def _plot_lagrange_points(records: list[ExoplanetRecord], samples: int,
                           seed: int, tag: str) -> int:
-    earth_a = 1.495978707e11  # [m]
-    jupiter_a = 5.2044 * earth_a  # [m]
+    earth_a = astronomical_unit_m()  # [m]
+    jupiter_a = jupiter_reference_orbit_au() * earth_a  # [m]
     systems = [
         BinarySystem(SUN_MASS_KG, EARTH_MASS_KG, earth_a, "Sun", "Earth"),
         BinarySystem(SUN_MASS_KG, JUPITER_MASS_KG, jupiter_a, "Sun", "Jupiter"),

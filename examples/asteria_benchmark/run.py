@@ -8,7 +8,8 @@ import math
 import numpy as np
 from tdpy.verbosity import print
 
-from gordion.capture import CaptureModel
+from gordion.capture import CaptureModel, reference_nucleon_mass_gev
+from gordion.bodies import asteria_jupiter_mass_kg, asteria_jupiter_radius_m
 
 
 class _ReferenceNumpy:
@@ -38,11 +39,11 @@ def main() -> None:
     composition = ((0.75, 1.0), (0.25, 4.0))
     asteria.set_elements(composition)
     model = CaptureModel(composition)
-    radius_m = 7.0e7  # [m]
-    mass_kg = 1.898e27  # [kg]
+    radius_m = asteria_jupiter_radius_m()  # [m]
+    mass_kg = asteria_jupiter_mass_kg()  # [kg]
     density_gev_cm3 = 0.4  # [GeV/cm^3]
     speed_m_s = 270000.0  # [m/s]
-    nucleon_mass_gev = 0.94  # [GeV]
+    nucleon_mass_gev = reference_nucleon_mass_gev()  # [GeV]
     dm_mass_gev = 10.0  # [GeV]
 
     print("Asteria Python v1.0 comparison, Jupiter with 75% H and 25% He by mass")

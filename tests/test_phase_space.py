@@ -16,6 +16,7 @@ from gordion.phase_space import (
     HaloModel,
     PhaseSpaceEnsemble,
     _sample_halo_velocity,
+    sample_surface_inflow,
     sample_unbound_phase_space,
     simulate_capture_trajectories,
 )
@@ -23,29 +24,67 @@ from gordion.phase_space import (
 
 @pytest.mark.parametrize('field', ['position_m', 'velocity_m_s', 'weight'])
 @pytest.mark.parametrize('invalid_kind', ['masked', 'complex'])
-def test_phase_space_rejects_hidden_or_complex_physical_values(field, invalid_kind):
+def test_phase_space_rejects_hidden_or_complex_physical_values(field, invalid_kind, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.numerics import has_masked_or_complex_values
+
     values = {'position_m': np.array([[1., 2., 3.]]),
               'velocity_m_s': np.array([[4., 5., 6.]]), 'weight': np.ones(1)}
     if invalid_kind == 'masked':
         values[field] = np.ma.array(values[field], mask=True)
     else:
         values[field] = values[field].astype(complex) + 1j
+    shared = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setitem(PhaseSpaceEnsemble.__post_init__.__globals__, 'has_masked_or_complex_values', shared)
     with pytest.raises(ValueError, match='unmasked real'):
         PhaseSpaceEnsemble(**values)
+    checked = list(values.values())[:list(values).index(field) + 1]
+    assert len(shared.call_args_list) == len(checked)
+    assert all(call.args[0] is value for call, value in zip(shared.call_args_list, checked))
 
 
 @pytest.mark.parametrize('container', [np.asarray, np.ma.asarray, list])
-def test_phase_space_preserves_valid_real_coordinates_and_weights(container):
+def test_phase_space_preserves_valid_real_coordinates_and_weights(container, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.numerics import has_masked_or_complex_values
+
     position = np.array([[1., 2., 3.], [4., 5., 6.]])  # [m]
     velocity = np.array([[7., 8., 9.], [10., 11., 12.]])  # [m/s]
     weight = np.array([0., 2.])
     supplied = [container(values) for values in (position, velocity, weight)]
     snapshots = [np.asanyarray(values).copy() for values in supplied]
+    shared = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setitem(PhaseSpaceEnsemble.__post_init__.__globals__, 'has_masked_or_complex_values', shared)
     ensemble = PhaseSpaceEnsemble(*supplied)
+    assert len(shared.call_args_list) == len(supplied)
+    assert all(call.args[0] is value for call, value in zip(shared.call_args_list, supplied))
     np.testing.assert_array_equal(ensemble.coordinates, np.column_stack((position, velocity)))
     np.testing.assert_array_equal(ensemble.weight, weight)
     for values, snapshot in zip(supplied, snapshots):
         np.testing.assert_array_equal(values, snapshot)
+
+
+@pytest.mark.parametrize('number', [1, 64])
+@pytest.mark.parametrize('body_velocity', [(0., 0., 0.), (232000., -35000., 0.)])
+def test_halo_velocity_reuses_maxwellian_dispersion(number, body_velocity, monkeypatch):
+    from unittest.mock import Mock
+    import gordion.phase_space as phase_space
+    from tdpy.statistics import maxwellian_component_dispersion
+
+    halo = HaloModel(body_velocity_m_s=body_velocity)
+    monkeypatch.setattr(phase_space, 'maxwellian_component_dispersion', lambda speed: speed / np.sqrt(2.0))
+    expected_rng = np.random.default_rng(42)
+    expected = phase_space._sample_halo_velocity(halo, number, expected_rng)
+    expected_next = expected_rng.random()
+    shared = Mock(wraps=maxwellian_component_dispersion)
+    monkeypatch.setattr(phase_space, 'maxwellian_component_dispersion', shared)
+    actual_rng = np.random.default_rng(42)
+    actual = phase_space._sample_halo_velocity(halo, number, actual_rng)
+
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+    assert actual_rng.random() == expected_next
+    shared.assert_called_once_with(halo.speed_scale_m_s)
 
 
 def test_unbound_samples_are_finite_six_dimensional_and_focused():
@@ -59,6 +98,80 @@ def test_unbound_samples_are_finite_six_dimensional_and_focused():
     assert np.all(radius <= earth.radius_m)
     assert np.all(speed >= earth.escape_speed_m_s(radius))
     assert np.all(samples.weight >= 1.0)
+
+
+@pytest.mark.parametrize('body_velocity', [(0., 0., 0.), (232000., -35000., 0.)])
+def test_unbound_samples_share_quadrature_without_changing_seeded_results(monkeypatch, body_velocity):
+    from unittest.mock import Mock
+    import gordion.phase_space as phase_space
+    from tdpy.numerics import quadrature_pair
+    from tdpy.statistics import sum_of_squares
+
+    earth = solar_system_bodies()['Earth']
+    halo = HaloModel(body_velocity_m_s=body_velocity)
+    assert phase_space.quadrature_pair is quadrature_pair
+    assert phase_space.sum_of_squares is sum_of_squares
+    monkeypatch.setattr(phase_space, 'quadrature_pair',
+                        lambda first, second: np.sqrt(first**2 + second**2))
+    monkeypatch.setattr(phase_space, 'sum_of_squares', lambda values, *, axis: np.sum(values**2, axis=axis))
+    expected = sample_unbound_phase_space(earth, 128, halo, seed=11, sanity_checks=True)
+    shared = Mock(wraps=quadrature_pair)
+    shared_squares = Mock(wraps=sum_of_squares)
+    monkeypatch.setattr(phase_space, 'quadrature_pair', shared)
+    monkeypatch.setattr(phase_space, 'sum_of_squares', shared_squares)
+    actual = sample_unbound_phase_space(earth, 128, halo, seed=11, sanity_checks=True)
+    np.testing.assert_array_equal(actual.position_m, expected.position_m)
+    np.testing.assert_array_equal(actual.velocity_m_s, expected.velocity_m_s)
+    np.testing.assert_array_equal(actual.weight, expected.weight)
+    shared.assert_called_once()
+    shared_squares.assert_called_once()
+    np.testing.assert_array_equal(shared_squares.call_args.args[0], actual.velocity_m_s)
+    assert shared_squares.call_args.kwargs == {'axis': 1}
+
+
+@pytest.mark.parametrize('body_velocity', [(0., 0., 0.), (232000., -35000., 0.)])
+def test_surface_inflow_shares_quadrature_without_changing_seeded_results(monkeypatch, body_velocity):
+    from unittest.mock import Mock
+    import gordion.phase_space as phase_space
+    from tdpy.numerics import quadrature_pair
+
+    earth = solar_system_bodies()['Earth']
+    halo = HaloModel(body_velocity_m_s=body_velocity)
+    assert phase_space.quadrature_pair is quadrature_pair
+    monkeypatch.setattr(phase_space, 'quadrature_pair',
+                        lambda first, second: np.sqrt(first**2 + second**2))
+    expected, expected_flux = sample_surface_inflow(earth, 128, halo, seed=13)
+    shared = Mock(wraps=quadrature_pair)
+    monkeypatch.setattr(phase_space, 'quadrature_pair', shared)
+    actual, actual_flux = sample_surface_inflow(earth, 128, halo, seed=13)
+    np.testing.assert_array_equal(actual.position_m, expected.position_m)
+    np.testing.assert_array_equal(actual.velocity_m_s, expected.velocity_m_s)
+    np.testing.assert_array_equal(actual.weight, expected.weight)
+    np.testing.assert_array_equal(actual_flux, expected_flux)
+    shared.assert_called_once()
+
+
+@pytest.mark.parametrize('body_velocity', [(0., 0., 0.), (232000., -35000., 0.)])
+def test_surface_inflow_reuses_unit_circle_without_changing_samples(monkeypatch, body_velocity):
+    from unittest.mock import Mock
+    import gordion.phase_space as phase_space
+    from tdpy.angles import unit_circle_ordinate
+
+    earth = solar_system_bodies()['Earth']
+    halo = HaloModel(body_velocity_m_s=body_velocity)
+    assert phase_space.unit_circle_ordinate is unit_circle_ordinate
+    monkeypatch.setattr(phase_space, 'unit_circle_ordinate', lambda value: np.sqrt(1.0 - value**2))
+    expected, expected_flux = sample_surface_inflow(earth, 128, halo, seed=13)
+    shared = Mock(wraps=unit_circle_ordinate)
+    monkeypatch.setattr(phase_space, 'unit_circle_ordinate', shared)
+    actual, actual_flux = sample_surface_inflow(earth, 128, halo, seed=13)
+    np.testing.assert_array_equal(actual.position_m, expected.position_m)
+    np.testing.assert_array_equal(actual.velocity_m_s, expected.velocity_m_s)
+    np.testing.assert_array_equal(actual.weight, expected.weight)
+    np.testing.assert_array_equal(actual_flux, expected_flux)
+    assert shared.call_count == 128
+    assert all(type(call.args[0]) is np.float64 and 0 <= call.args[0] <= 1
+               for call in shared.call_args_list)
 
 
 def test_shifted_halo_velocity_is_truncated_in_the_galactic_frame():
@@ -96,6 +209,66 @@ def test_transport_returns_capture_phase_points_and_passes_scatter_sanity():
     assert result.capture_rate_per_second >= 0.0
 
 
+def test_transport_midpoint_preserves_seeded_trajectories(monkeypatch):
+    from unittest.mock import Mock
+    import gordion.phase_space as phase_space
+    from tdpy.numerics import arithmetic_midpoint
+    from tdpy.statistics import normalize_by_sum
+
+    earth = solar_system_bodies()['Earth']
+    arguments = (earth, 8, 10.0, 1e-30, HaloModel())
+    options = dict(step_fraction=.05, max_steps=1000, sample_stride=5, seed=17, sanity_checks=True)
+    assert phase_space.arithmetic_midpoint is arithmetic_midpoint
+    assert phase_space.normalize_by_sum is normalize_by_sum
+    monkeypatch.setattr(phase_space, 'arithmetic_midpoint', lambda first, second: .5 * (first + second))
+    monkeypatch.setattr(phase_space, 'normalize_by_sum', lambda values: values / values.sum())
+    expected = simulate_capture_trajectories(*arguments, **options)
+    shared = Mock(wraps=arithmetic_midpoint)
+    shared_normalization = Mock(wraps=normalize_by_sum)
+    monkeypatch.setattr(phase_space, 'arithmetic_midpoint', shared)
+    monkeypatch.setattr(phase_space, 'normalize_by_sum', shared_normalization)
+    actual = simulate_capture_trajectories(*arguments, **options)
+    np.testing.assert_array_equal(actual.particle_status, expected.particle_status)
+    np.testing.assert_array_equal(actual.scatter_count, expected.scatter_count)
+    np.testing.assert_array_equal(actual.sample_particle_index, expected.sample_particle_index)
+    for observed, reference in ((actual.trajectory_samples, expected.trajectory_samples),
+                                (actual.capture_phase_space, expected.capture_phase_space)):
+        np.testing.assert_array_equal(observed.position_m, reference.position_m)
+        np.testing.assert_array_equal(observed.velocity_m_s, reference.velocity_m_s)
+        np.testing.assert_array_equal(observed.weight, reference.weight)
+    assert actual.capture_rate_per_second == expected.capture_rate_per_second
+    assert shared.call_count > 0
+    assert np.sum(actual.scatter_count) > 0
+    assert shared_normalization.call_count == np.sum(actual.scatter_count)
+
+
+def test_transport_midpoint_uses_tdpy():
+    import subprocess
+    import sys
+
+    code = '''
+import numpy as np
+import tdpy.numerics
+import tdpy.util
+assert callable(tdpy.numerics.arithmetic_midpoint)
+import gordion.phase_space as phase_space
+from gordion.bodies import solar_system_bodies
+earth = solar_system_bodies()['Earth']
+args = (earth, 2, 10., 1e-30)
+options = dict(step_fraction=.05, max_steps=50, sample_stride=5, seed=17)
+fallback = phase_space.arithmetic_midpoint
+phase_space.arithmetic_midpoint = lambda first, second: .5 * (first + second)
+expected = phase_space.simulate_capture_trajectories(*args, **options)
+phase_space.arithmetic_midpoint = fallback
+actual = phase_space.simulate_capture_trajectories(*args, **options)
+np.testing.assert_array_equal(actual.particle_status, expected.particle_status)
+np.testing.assert_array_equal(actual.scatter_count, expected.scatter_count)
+np.testing.assert_array_equal(actual.trajectory_samples.coordinates, expected.trajectory_samples.coordinates)
+'''
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_transport_is_reproducible_with_independent_random_streams():
     earth = solar_system_bodies()["Earth"]
     arguments = (earth, 8, 10.0, 1e-30, HaloModel())
@@ -108,6 +281,7 @@ def test_transport_is_reproducible_with_independent_random_streams():
 
     first = simulate_capture_trajectories(*arguments, **options)
     second = simulate_capture_trajectories(*arguments, **options)
+    explicit = simulate_capture_trajectories(*arguments, nucleon_mass_gev=0.94, **options)
 
     np.testing.assert_array_equal(first.particle_status, second.particle_status)
     np.testing.assert_array_equal(
@@ -118,6 +292,11 @@ def test_transport_is_reproducible_with_independent_random_streams():
         first.capture_phase_space.coordinates,
         second.capture_phase_space.coordinates,
     )
+    np.testing.assert_array_equal(first.particle_status, explicit.particle_status)
+    np.testing.assert_array_equal(first.scatter_count, explicit.scatter_count)
+    np.testing.assert_array_equal(first.trajectory_samples.coordinates, explicit.trajectory_samples.coordinates)
+    np.testing.assert_array_equal(first.capture_phase_space.coordinates, explicit.capture_phase_space.coordinates)
+    assert first.capture_rate_per_second == explicit.capture_rate_per_second
 
 
 def test_lagrange_points_are_equilibria_and_samples_have_six_coordinates():

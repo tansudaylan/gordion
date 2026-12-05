@@ -89,16 +89,17 @@ New downloads include NASA's `pl_bmassjlim` and `pl_radjlim` columns. Rows with
 nonzero mass or radius limit flags are excluded from model inputs. The returned
 `mass_limit_flag` and `radius_limit_flag` fields preserve known zero flags or
 `None` when metadata is absent. Legacy snapshots without these columns remain
-readable, but their limit status is unknown and their contents are not silently
-reclassified as measurements. See the
+readable and retain unknown limit status. See the
 [NASA column definitions](https://exoplanetarchive.ipac.caltech.edu/docs/API_PS_columns.html).
 Downloads also include `pl_orbperlim` and `st_masslim`. Known period or host-mass
 limits become `None` rather than exact orbital inputs, while their flags remain
 in `period_limit_flag` and `host_mass_limit_flag`. The phase-space example adds
 no orbital-speed contribution when either input is unavailable. Missing legacy
 flags remain unknown.
-This does not establish that a response is complete. Choose `--mode solar`, `--mode exoplanets`, `--mode cmf`, or
-`--mode lagrange` to run one part at a time. Timestamped figures go to
+The cache checks the response schema, usable rows, and unique names. Archive
+pagination and query limits determine catalog completeness. Choose one of
+`--mode solar`, `--mode exoplanets`, `--mode cmf`, or `--mode lagrange` to run
+one part at a time. Timestamped figures go to
 `examples/planetary_phase_space/visuals/`. Capture summaries and the catalog's
 6D samples stay under the ignored `data/planetary_phase_space/` directory.
 
@@ -173,7 +174,25 @@ The former `AsteriaCapture` name remains an alias for compatibility.
 At zero cross section, both conventions return zero optical depth. The
 multiscatter probability uses `log1p`, `expm1`, and a regularized incomplete
 gamma function to retain small positive probabilities and avoid inverse-power
-overflow. The physical expression and its assumptions are unchanged.
+overflow. At small optical depth, the scatter-count probability uses an
+equivalent log-space expression to retain representable values. The physical
+expressions and their assumptions are unchanged.
+Reduced masses and the weak-scattering mass ratio also use bounded forms to
+avoid overflow or false zeros for extreme finite particle masses.
+
+The weak-scattering calculation sums capture occurring at or before each
+scatter, following equations 2.6 and 2.7 of Leane & Smirnov (2023). Earlier
+outputs omitted captures on earlier scatters and can underestimate rates.
+Regenerate affected results from their original inputs.
+
+The reflection fit's intermediate-mass branch interpolates between the two
+transition values in equations 5.3-5.7 of Leane & Smirnov (2023). Earlier
+Gordion outputs used a different interpolation and can overestimate the
+reflection-limited capture rate in this branch. Regenerate affected results
+from their original inputs before using them for quantitative comparisons.
+The Asteria v1.0 Python implementation also differs from those published
+equations in its velocity-ratio expression and interpolation, so the six
+Jupiter comparisons below do not establish parity across this branch.
 
 The scalar `speed_m_s` accepted by the rate model follows Asteria's effective
 Maxwellian-speed convention. It is not the mean speed of the shifted,
@@ -215,6 +234,26 @@ differences. The reported regimes come from Gordion's model.
 With NumPy 2, the example restores `np.math` inside Asteria's module because the
 v1.0 release expects it.
 
+A separate optional test compares an Earth-sized, oxygen-only toy body for
+$100\,\mathrm{GeV}$ dark matter at Gordion optical depths 0.1, 1.49, 1.51,
+3, and 30, under both cross-section conventions. In the local Asteria v1.0
+comparison, the largest rate difference at those points is $\sim0.17\%$.
+This comparison isolates oxygen capture at five optical depths. An Earth
+composition model and additional capture regimes require separate comparisons.
+
+At the optical-depth threshold of 1.5, the rate approximations switch branches.
+For this toy, Gordion's rate falls by $\sim20\%$ between
+optical depths 1.4999 and 1.5001. The released Asteria uses a rounded
+GeV-to-kg conversion, so at Gordion optical depth 1.5001 its optical depth is
+$\sim1.49982$ and it selects the other branch. The resulting rates differ by
+$\sim20\%$ at the same cross section. An independent capture calculation can
+determine which branch better represents the physical rate. With Asteria on
+`PYTHONPATH`, run the comparison tests with:
+
+```bash
+python -m pytest tests/test_capture.py -k 'oxygen_toy_capture_against_asteria or oxygen_toy_transition_uses_different_asteria_branch'
+```
+
 Reference: Leane & Smirnov (2023), *Dark Matter Capture in Celestial Objects:
 Treatment Across Kinematic and Interaction Regimes*,
 [arXiv:2309.00669](https://arxiv.org/abs/2309.00669). Asteria v1.0 is
@@ -222,4 +261,4 @@ Treatment Across Kinematic and Interaction Regimes*,
 
 ## Name
 
-The package takes its name from [Gordion](https://en.wikipedia.org/wiki/Gordion), the ancient Phrygian capital in central Anatolia associated with the Gordian-knot tradition. This Gordion follows how gravity and collisions change dark-matter trajectories and lead to capture.
+The package takes its name from [Gordion](https://whc.unesco.org/en/list/1669/), the ancient Phrygian capital in central Anatolia associated with the [Gordian-knot tradition](https://www.penn.museum/sites/gordion/). The knot is a fitting image for what I study here: Gordion tracks dark matter as gravity and collisions change its path and can leave it bound to a modeled body.

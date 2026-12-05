@@ -14,12 +14,17 @@ from math import ceil, exp, expm1, log, log1p, pi, sqrt
 from typing import Iterable
 
 import numpy as np
+from scipy.constants import G
 from scipy.integrate import quad
-from scipy.special import gammainc
+from scipy.special import gammainc, gammaln, hyp1f1
 
 
-G = 6.67430e-11  # [m^3 kg^-1 s^-2]
 GEV_TO_KG = 1.78266192e-27  # [kg/GeV]
+
+
+def reference_nucleon_mass_gev():
+    """Return the rounded nucleon mass used in the capture examples [GeV]."""
+    return 0.94
 
 
 @dataclass(frozen=True)
@@ -94,7 +99,9 @@ def _validate_inputs(
 
 
 def _reduced_mass(first_gev: float, second_gev: float) -> float:
-    return first_gev * second_gev / (first_gev + second_gev)
+    smaller = min(float(first_gev), float(second_gev))
+    larger = max(float(first_gev), float(second_gev))
+    return smaller / (1.0 + smaller / larger)
 
 
 def _nucleus_cross_section(
@@ -127,6 +134,12 @@ def _beta(dm_mass_gev: float, target_mass_gev: float) -> float:
 def _scatter_probability(optical_depth: float, scatters: int | float) -> float:
     if optical_depth <= 0.0 or scatters <= 0.0:
         return 0.0
+    if optical_depth < 0.1:
+        shape = scatters + 2.0
+        log_probability = (log(2.0) + log(scatters + 1.0) + scatters * log(optical_depth)
+                           - float(gammaln(shape + 1.0))
+                           + log(float(hyp1f1(shape, shape + 1.0, -optical_depth))))
+        return exp(log_probability)
     return 2.0 * (scatters + 1.0) * float(gammainc(scatters + 2.0, optical_depth)) / optical_depth**2
 
 
@@ -169,7 +182,11 @@ def _reflection_fraction(speed_m_s: float, escape_m_s: float, mass_ratio: float)
     if mass_ratio < mass_transition:
         fraction = f_light
     elif mass_ratio < mass_heavy:
-        fraction = (mass_transition - f_light + mass_ratio * (f_light - 1.0)) / (mass_transition - 1.0)
+        transition_light = sqrt(max(0.0, (4.0 / pi) *
+                                    log(max(1.0 - 2.0 * mass_transition / (1.0 + mass_transition) ** 2, 1e-300)) /
+                                    log(velocity_ratio)))
+        fraction = (transition_light + (mass_ratio - mass_transition) *
+                    (capture_heavy - transition_light) / (mass_heavy - mass_transition))
     else:
         fraction = mass_ratio / (mass_ratio - mass_heavy + mass_heavy / capture_heavy)
     return float(np.clip(fraction, 0.0, 1.0))
@@ -223,7 +240,7 @@ class CaptureModel:
         self.composition = _composition(composition)
 
     def optical_depth(self, radius_m: float, mass_kg: float, dm_mass_gev: float,
-                      sigma_cm2: float, nucleon_mass_gev: float = 0.94,
+                      sigma_cm2: float, nucleon_mass_gev: float = reference_nucleon_mass_gev(),
                       scale_from_nucleon: bool = True) -> float:
         tau = 0.0
         for species in self.composition:
@@ -280,14 +297,14 @@ class CaptureModel:
         if tau <= 0.0:
             return 0.0
         vesc = escape_speed(radius_m, mass_kg)
-        mu = dm_mass_gev / target_mass
+        mass_ratio = min(dm_mass_gev, target_mass) / max(dm_mass_gev, target_mass)
+        speed_ratio = vesc / speed_m_s
         geometric = geometric_capture_rate(radius_m, mass_kg, density_gev_cm3,
                                             speed_m_s, dm_mass_gev)
-        mismatch = mu / (1.0 + mu**2) * (vesc / speed_m_s) ** 2
+        mismatch = mass_ratio / (1.0 + mass_ratio**2) * speed_ratio**2
         if mismatch <= 1e-5:
-            k_value = (9.0 * vesc**4 * mu) / (
-                (2.0 + 3.0 * (vesc / speed_m_s) ** 2) * speed_m_s**4 * (1.0 + mu) ** 2
-            )
+            k_value = (9.0 * speed_ratio**4 / (2.0 + 3.0 * speed_ratio**2)
+                       * mass_ratio / (1.0 + mass_ratio)**2)
             return geometric * sum(
                 _scatter_probability(tau, number) * number * k_value
                 for number in range(1, 10)
@@ -298,7 +315,8 @@ class CaptureModel:
         xibar = speed_m_s**2 / 3.0
         xiesc = vesc**2 / 2.0
         rate = 0.0
-        for number in range(1, 10):
+        cumulative_capture = 0.0
+        for number in range(1, 11):
             exponent = number - 1
             ximin = xiesc * ((beta_log / beta) ** exponent - 1.0)
             ximax = xiesc * ((beta_log / beta) ** exponent / (1.0 - beta) - 1.0)
@@ -306,10 +324,11 @@ class CaptureModel:
             q_value = ((xibar + xiesc + ximin) * exp(-ximin / xibar)
                        - (xibar + xiesc + ximax) * exp(-ximax / xibar))
             kappa = (xiesc / beta**number) * beta_log**exponent * p_value - (1.0 / beta - 1.0) * q_value
-            rate += _scatter_probability(tau, number) * max(
+            cumulative_capture += max(
                 0.0, pi * radius_m**2 * sqrt(8.0 / pi)
                 * (density_gev_cm3 * 1e6 / dm_mass_gev) / sqrt(xibar) * kappa
             )
+            rate += _scatter_probability(tau, number) * cumulative_capture
         return rate
 
     def _strong_rate(self, radius_m: float, mass_kg: float, density_gev_cm3: float,
@@ -353,7 +372,7 @@ class CaptureModel:
 
     def calculate(self, radius_m: float, mass_kg: float, density_gev_cm3: float,
                   speed_m_s: float, dm_mass_gev: float, sigma_cm2: float,
-                  nucleon_mass_gev: float = 0.94,
+                  nucleon_mass_gev: float = reference_nucleon_mass_gev(),
                   scale_from_nucleon: bool = True) -> CaptureResult:
         """Return the capture rate and kinematic-regime metadata."""
 

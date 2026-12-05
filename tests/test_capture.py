@@ -50,6 +50,32 @@ def test_capture_annihilation_without_annihilation_has_linear_growth():
     assert np.isinf(result.equilibration_timescale_s)
 
 
+@pytest.mark.parametrize('optical_depth, scatters', [(1e-200, 1), (1e-100, 2), (0.01, 1), (0.01, 2), (0.01, 5)])
+def test_scatter_probability_retains_small_optical_depth(optical_depth, scatters):
+    from math import exp, factorial
+    from scipy.integrate import quad
+    from gordion.capture import _scatter_probability
+
+    integral = quad(lambda radius: radius**(scatters + 1) * exp(-optical_depth * radius), 0.0, 1.0)[0]
+    expected = 2.0 * optical_depth**scatters * integral / factorial(scatters)
+    with np.errstate(all='raise'):
+        actual = _scatter_probability(optical_depth, scatters)
+    assert actual == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert actual > 0.0
+
+
+def test_scatter_probability_is_continuous_across_small_depth_branch():
+    from scipy.integrate import quad
+    from scipy.special import gamma
+    from gordion.capture import _scatter_probability
+
+    scatters = 1.5
+    for optical_depth in (0.099999, 0.1, 0.100001):
+        integral = quad(lambda radius: radius**(scatters + 1) * np.exp(-optical_depth * radius), 0.0, 1.0)[0]
+        expected = 2.0 * optical_depth**scatters * integral / gamma(scatters + 1)
+        assert _scatter_probability(optical_depth, scatters) == pytest.approx(expected, rel=1e-11)
+
+
 @pytest.mark.parametrize('capture,age', [
     (np.int64(2**62), np.int64(4)),
     (np.uint64(2**63), np.uint64(4)),
@@ -132,8 +158,13 @@ def test_capture_annihilation_short_time_with_large_equilibrium_population(age):
 @pytest.mark.parametrize('position', [0, 1, 2])
 @pytest.mark.parametrize('value', [np.ma.array(4.0, mask=True), np.complex128(4.0), 4.0 + 0.2j])
 def test_capture_annihilation_rejects_hidden_or_complex_inputs_before_math(monkeypatch, position, value):
+    from unittest.mock import Mock
+    from tdpy.numerics import has_masked_or_complex_values
+
     parameters = [4.0, 0.25, 2.0]  # [s^-1, s^-1, s]
     parameters[position] = value
+    shared = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setitem(evolve_capture_annihilation.__globals__, 'has_masked_or_complex_values', shared)
 
     def unexpected_math(*args, **kwargs):
         pytest.fail('Invalid population inputs reached the evolution calculation')
@@ -141,17 +172,26 @@ def test_capture_annihilation_rejects_hidden_or_complex_inputs_before_math(monke
     monkeypatch.setattr(np, 'sqrt', unexpected_math)
     with pytest.raises(ValueError, match='unmasked real'):
         evolve_capture_annihilation(*parameters)
+    assert len(shared.call_args_list) == position + 1
+    assert all(call.args[0] is argument for call, argument in zip(shared.call_args_list, parameters))
 
 
 @pytest.mark.parametrize('container', [float, np.float64, np.asarray, np.ma.array])
 @pytest.mark.parametrize('coefficient', [0.0, 0.25])
-def test_capture_annihilation_preserves_real_scalar_containers(container, coefficient):
+def test_capture_annihilation_preserves_real_scalar_containers(container, coefficient, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.numerics import has_masked_or_complex_values
+
     parameters = [container(4.0), container(coefficient), container(2.0)]  # [s^-1, s^-1, s]
     original_data = [np.ma.getdata(value).copy() for value in parameters]
     original_masks = [np.ma.getmaskarray(value).copy() for value in parameters]
     expected = evolve_capture_annihilation(4.0, coefficient, 2.0)
+    shared = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setitem(evolve_capture_annihilation.__globals__, 'has_masked_or_complex_values', shared)
     actual = evolve_capture_annihilation(*parameters)
     assert actual == expected
+    assert len(shared.call_args_list) == len(parameters)
+    assert all(call.args[0] is argument for call, argument in zip(shared.call_args_list, parameters))
     for value, data, mask in zip(parameters, original_data, original_masks):
         np.testing.assert_array_equal(np.ma.getdata(value), data)
         np.testing.assert_array_equal(np.ma.getmaskarray(value), mask)
@@ -217,6 +257,48 @@ def test_legacy_capture_name_remains_compatible():
     assert AsteriaCapture is CaptureModel
 
 
+@pytest.mark.parametrize('dm_mass_gev', [3.0, 1000.0])
+@pytest.mark.parametrize('optical_depth', [0.5, 1.3])
+@pytest.mark.parametrize('scale_from_nucleon', [False, True])
+def test_weak_capture_includes_earlier_capture_events(dm_mass_gev, optical_depth, scale_from_nucleon):
+    from math import exp, factorial, log, pi, sqrt
+    from scipy.integrate import quad
+    from gordion.capture import escape_speed
+
+    radius_m = 6.371e6  # [m]
+    mass_kg = 5.9722e24  # [kg]
+    target_mass_gev = 16.0  # [GeV]
+    model = CaptureModel(((1.0, target_mass_gev),))
+    reference_sigma = 1e-40  # [cm^2]
+    reference_depth = model.optical_depth(radius_m, mass_kg, dm_mass_gev, reference_sigma,
+                                           scale_from_nucleon=scale_from_nucleon)
+    sigma = reference_sigma * optical_depth / reference_depth  # [cm^2]
+    escape_m_s = escape_speed(radius_m, mass_kg)
+    beta = 4.0 * dm_mass_gev * target_mass_gev / (dm_mass_gev + target_mass_gev)**2
+    beta_log = log(1.0 / (1.0 - beta))
+    velocity_scale = HALO_SPEED_M_S**2 / 3.0  # [m^2 s^-2]
+    escape_scale = (escape_m_s**2 / 2.0) / velocity_scale
+    coefficients = []
+    for event in range(1, 11):
+        factor = (beta_log / beta)**(event - 1)
+        lower = escape_scale * (factor - 1.0)
+        upper = escape_scale * (factor / (1.0 - beta) - 1.0)
+        integrand = lambda value: ((value + escape_scale) * (1.0 - 1.0 / beta)
+                                   + escape_scale * beta_log**(event - 1) / beta**event) * exp(-value)
+        coefficients.append(quad(integrand, lower, upper, epsabs=1e-16, epsrel=1e-11)[0])
+    total = 0.0
+    for count in range(1, 11):
+        probability = quad(lambda radius: 2.0 * radius * exp(-radius * optical_depth)
+                           * (radius * optical_depth)**count / factorial(count), 0.0, 1.0)[0]
+        total += probability * sum(coefficients[:count])
+    number_density = HALO_DENSITY_GEV_CM3 * 1e6 / dm_mass_gev
+    expected = pi * radius_m**2 * number_density * sqrt(8.0 / pi) * sqrt(velocity_scale) * total
+    actual = model.calculate(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                             dm_mass_gev, sigma, scale_from_nucleon=scale_from_nucleon)
+    assert actual.regime == 'single-scatter'
+    assert actual.rate_per_second == pytest.approx(expected, rel=1e-9)
+
+
 @pytest.mark.parametrize(
     ("sigma_cm2", "expected_rate"),
     (
@@ -234,6 +316,122 @@ def test_capture_matches_asteria_v1_jupiter_reference(jupiter_capture, sigma_cm2
     assert result == pytest.approx(expected_rate, rel=3e-3)
 
 
+@pytest.mark.parametrize('scale_from_nucleon', [False, True])
+@pytest.mark.parametrize(('optical_depth', 'regime'), [
+    (0.1, 'single-scatter'), (1.49, 'single-scatter'),
+    (1.51, 'multiscatter'), (3.0, 'multiscatter'), (30.0, 'multiscatter'),
+])
+def test_oxygen_toy_capture_against_asteria(monkeypatch, scale_from_nucleon, optical_depth, regime):
+    asteria = pytest.importorskip('asteria')
+    from examples.asteria_benchmark.run import _ReferenceNumpy
+
+    monkeypatch.setattr(asteria, 'np', _ReferenceNumpy())
+    monkeypatch.setattr(asteria, 'elements', None)
+    composition = ((1., 16.),)
+    asteria.set_elements(composition)
+    model = CaptureModel(composition)
+    radius_m = 6.371e6  # [m]
+    mass_kg = 5.9722e24  # [kg]
+    dm_mass_gev = 100.  # [GeV]
+    reference_sigma = 1.e-40  # [cm^2]
+    base_depth = model.optical_depth(radius_m, mass_kg, dm_mass_gev, reference_sigma,
+                                     scale_from_nucleon=scale_from_nucleon)
+    sigma = reference_sigma * optical_depth / base_depth  # [cm^2]
+    result = model.calculate(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                             dm_mass_gev, sigma, scale_from_nucleon=scale_from_nucleon)
+    reference_function = asteria.multicapture if scale_from_nucleon else asteria.multicapture_noA
+    reference = float(reference_function(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                                         0.94, sigma, dm_mass_gev))
+    reference_depth_function = asteria.taumulti if scale_from_nucleon else asteria.taumulti_noA
+    reference_depth = reference_depth_function(radius_m, mass_kg, 0.94, dm_mass_gev, sigma)
+    assert result.regime == regime
+    assert result.optical_depth == pytest.approx(optical_depth, rel=1.e-12)
+    assert reference_depth == pytest.approx(optical_depth, rel=3.e-3)
+    assert (reference_depth < 1.5) == (regime == 'single-scatter')
+    assert np.isfinite(reference) and reference > 0.
+    assert result.rate_per_second == pytest.approx(reference, rel=3.e-3)
+
+
+@pytest.mark.parametrize('scale_from_nucleon', [False, True])
+@pytest.mark.parametrize(('optical_depth', 'regime'), [
+    (0.1, 'single-scatter'), (3.0, 'multiscatter'),
+])
+def test_mixed_body_capture_against_asteria(monkeypatch, scale_from_nucleon, optical_depth, regime):
+    asteria = pytest.importorskip('asteria')
+    from examples.asteria_benchmark.run import _ReferenceNumpy
+
+    monkeypatch.setattr(asteria, 'np', _ReferenceNumpy())
+    monkeypatch.setattr(asteria, 'elements', None)
+    composition = ((0.32, 56.), (0.30, 16.), (0.38, 28.))
+    asteria.set_elements(composition)
+    model = CaptureModel(composition)
+    radius_m = 6.371e6
+    mass_kg = 5.9722e24
+    dm_mass_gev = 100.
+    reference_sigma = 1.e-40
+    base_depth = model.optical_depth(radius_m, mass_kg, dm_mass_gev, reference_sigma,
+                                     scale_from_nucleon=scale_from_nucleon)
+    sigma = reference_sigma * optical_depth / base_depth
+    result = model.calculate(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                             dm_mass_gev, sigma, scale_from_nucleon=scale_from_nucleon)
+    depth_function = asteria.taumulti if scale_from_nucleon else asteria.taumulti_noA
+    rate_function = asteria.multicapture if scale_from_nucleon else asteria.multicapture_noA
+    reference_depth = depth_function(radius_m, mass_kg, 0.94, dm_mass_gev, sigma)
+    reference_rate = rate_function(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                                   0.94, sigma, dm_mass_gev)
+    assert result.regime == regime
+    assert result.optical_depth == pytest.approx(optical_depth, rel=1.e-12)
+    assert reference_depth == pytest.approx(optical_depth, rel=3.e-3)
+    assert np.isfinite(reference_rate) and reference_rate > 0.
+    assert result.rate_per_second == pytest.approx(reference_rate, rel=5.e-3)
+
+
+@pytest.mark.parametrize('scale_from_nucleon', [False, True])
+def test_oxygen_toy_transition_uses_different_asteria_branch(monkeypatch, scale_from_nucleon):
+    asteria = pytest.importorskip('asteria')
+    from examples.asteria_benchmark.run import _ReferenceNumpy
+    from gordion.capture import GEV_TO_KG
+
+    monkeypatch.setattr(asteria, 'np', _ReferenceNumpy())
+    monkeypatch.setattr(asteria, 'elements', None)
+    asteria.set_elements(((1., 16.),))
+    model = CaptureModel(((1., 16.),))
+    radius_m = 6.371e6  # [m]
+    mass_kg = 5.9722e24  # [kg]
+    dm_mass_gev = 100.  # [GeV]
+    reference_sigma = 1.e-40  # [cm^2]
+    base_depth = model.optical_depth(radius_m, mass_kg, dm_mass_gev, reference_sigma,
+                                     scale_from_nucleon=scale_from_nucleon)
+    sigma = reference_sigma * 1.5001 / base_depth  # [cm^2]
+    result = model.calculate(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                             dm_mass_gev, sigma, scale_from_nucleon=scale_from_nucleon)
+    depth_function = asteria.taumulti if scale_from_nucleon else asteria.taumulti_noA
+    rate_function = asteria.multicapture if scale_from_nucleon else asteria.multicapture_noA
+    reference_depth = depth_function(radius_m, mass_kg, 0.94, dm_mass_gev, sigma)
+    reference_rate = rate_function(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                                   0.94, sigma, dm_mass_gev)
+    weak_function = asteria.weakcapture if scale_from_nucleon else asteria.weakcapture_noA
+    weak_rate = weak_function(radius_m, mass_kg, HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S,
+                              16., 0, 0.94, sigma, dm_mass_gev)
+    assert result.regime == 'multiscatter'
+    assert result.optical_depth == pytest.approx(1.5001, rel=1.e-12)
+    assert reference_depth < 1.5
+    assert reference_depth / result.optical_depth == pytest.approx(GEV_TO_KG / asteria.GEVtoKG)
+    assert reference_rate == pytest.approx(weak_rate)
+    assert np.isfinite(result.rate_per_second) and result.rate_per_second > 0.
+
+
+def test_reference_nucleon_mass_preserves_public_api_defaults():
+    from inspect import signature
+    from gordion.capture import CaptureModel, reference_nucleon_mass_gev
+    from gordion.phase_space import simulate_capture_trajectories
+
+    value = reference_nucleon_mass_gev()  # [GeV]
+    assert value == 0.94 and type(value) is float
+    for function in (CaptureModel.optical_depth, CaptureModel.calculate, simulate_capture_trajectories):
+        assert signature(function).parameters['nucleon_mass_gev'].default == value
+
+
 def test_nucleon_scaling_and_nucleus_cross_section_differ(jupiter_capture):
     scaled = jupiter_capture.multicapture(
         JUPITER_RADIUS_M, JUPITER_MASS_KG, HALO_DENSITY_GEV_CM3,
@@ -245,6 +443,54 @@ def test_nucleon_scaling_and_nucleus_cross_section_differ(jupiter_capture):
     )
 
     assert scaled > unscaled > 0.0
+
+
+@pytest.mark.parametrize('first, second', [(56.0, 1e308), (1e308, 1e308), (1e-200, 1e-200), (0.94, 10.0)])
+def test_reduced_mass_retains_finite_extreme_values(first, second):
+    from gordion.capture import _reduced_mass
+
+    with localcontext() as context:
+        context.prec = 100
+        first_decimal = Decimal.from_float(first)
+        second_decimal = Decimal.from_float(second)
+        expected = float(first_decimal * second_decimal / (first_decimal + second_decimal))
+    with np.errstate(all='raise'):
+        actual = _reduced_mass(first, second)
+    assert actual == pytest.approx(expected, rel=1e-15, abs=0.0)
+    assert _reduced_mass(second, first) == pytest.approx(expected, rel=1e-15, abs=0.0)
+
+
+def test_nucleus_scaled_optical_depth_stays_finite_for_heavy_dark_matter():
+    model = CaptureModel(((1.0, 56.0),))
+    ordinary = model.optical_depth(JUPITER_RADIUS_M, JUPITER_MASS_KG, 1e100, 1e-40)
+    extreme = model.optical_depth(JUPITER_RADIUS_M, JUPITER_MASS_KG, 1e308, 1e-40)
+    assert np.isfinite(extreme) and extreme > 0.0
+    assert extreme == pytest.approx(ordinary, rel=1e-14)
+
+
+@pytest.mark.parametrize('dm_mass', [1e150, 1e308])
+def test_weak_capture_handles_heavy_dark_matter_without_ratio_overflow(dm_mass):
+    from gordion.capture import _scatter_probability, escape_speed, geometric_capture_rate
+
+    model = CaptureModel(((1.0, 56.0),))
+    optical_depth = model.optical_depth(JUPITER_RADIUS_M, JUPITER_MASS_KG, dm_mass, 1e-40)
+    geometric = geometric_capture_rate(JUPITER_RADIUS_M, JUPITER_MASS_KG,
+                                       HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S, dm_mass)
+    with localcontext() as context:
+        context.prec = 100
+        speed_ratio = Decimal.from_float(escape_speed(JUPITER_RADIUS_M, JUPITER_MASS_KG)) / Decimal.from_float(HALO_SPEED_M_S)
+        mass_ratio = Decimal(56) / Decimal.from_float(dm_mass)
+        k_value = (9 * speed_ratio**4 / (2 + 3 * speed_ratio**2)
+                   * mass_ratio / (1 + mass_ratio)**2)
+        weighted_scatter = sum(Decimal.from_float(_scatter_probability(optical_depth, number)) * number
+                               for number in range(1, 10))
+        expected = float(Decimal.from_float(geometric) * weighted_scatter * k_value)
+    result = model.calculate(JUPITER_RADIUS_M, JUPITER_MASS_KG,
+                             HALO_DENSITY_GEV_CM3, HALO_SPEED_M_S, dm_mass, 1e-40)
+    assert result.regime == 'single-scatter'
+    assert result.rate_per_second == pytest.approx(expected, rel=1e-13, abs=0.0)
+    if dm_mass == 1e150:
+        assert result.rate_per_second > 0.0
 
 
 @pytest.mark.parametrize(
@@ -276,6 +522,62 @@ def test_capture_result_exposes_regime_and_optical_depth(jupiter_capture):
     assert result.optical_depth > 1.5
     assert 0.0 <= result.reflection_fraction <= 1.0
     assert result.rate_per_second <= result.geometric_rate_per_second
+
+
+@pytest.mark.parametrize('escape_m_s', [11200., 60000., 617600.])
+@pytest.mark.parametrize('region', ['light', 'transition', 'middle', 'heavy_transition', 'heavy'])
+def test_reflection_fraction_matches_published_piecewise_fit(escape_m_s, region):
+    from gordion.capture import _reflection_fraction
+
+    speed_m_s = 270000.
+    log_speed = np.log(np.sqrt(1. + (speed_m_s / escape_m_s)**2))
+    count_transition = 12. + 1.8 * log_speed
+    velocity_ratio = escape_m_s**2 / (speed_m_s**2 + escape_m_s**2)
+    root = velocity_ratio**(1. / count_transition)
+    mass_transition = (np.sqrt(2. * root - 1.) - root) / (root - 1.)
+    mass_heavy = 1.56 * (1. - 1. / (1. + 0.52 * log_speed))
+    capture_heavy = 0.22 * (1. + 3.58 / (1. + 0.23 * log_speed))
+
+    def light_fraction(mass_ratio):
+        return np.sqrt(4. / np.pi * np.log(1. - 2. * mass_ratio / (1. + mass_ratio)**2)
+                       / np.log(velocity_ratio))
+
+    ratio = {'light': mass_transition / 2., 'transition': mass_transition,
+             'middle': (mass_transition + mass_heavy) / 2.,
+             'heavy_transition': mass_heavy, 'heavy': 2. * mass_heavy}[region]
+    if region in ('light', 'transition'):
+        expected = light_fraction(ratio)
+    elif region in ('middle', 'heavy_transition'):
+        low_value = light_fraction(mass_transition)
+        expected = low_value + (ratio - mass_transition) * (capture_heavy - low_value) / (mass_heavy - mass_transition)
+    else:
+        expected = ratio / (ratio - mass_heavy + mass_heavy / capture_heavy)
+    assert _reflection_fraction(speed_m_s, escape_m_s, ratio) == pytest.approx(expected, rel=1e-12)
+
+
+def test_published_reflection_fit_limits_public_capture_rate():
+    from gordion.capture import escape_speed
+
+    model = CaptureModel(((1., 16.),))
+    escape_m_s = escape_speed(JUPITER_RADIUS_M, JUPITER_MASS_KG)
+    speed_m_s = 270000.
+    log_speed = np.log(np.sqrt(1. + (speed_m_s / escape_m_s)**2))
+    velocity_ratio = escape_m_s**2 / (speed_m_s**2 + escape_m_s**2)
+    root = velocity_ratio**(1. / (12. + 1.8 * log_speed))
+    mass_transition = (np.sqrt(2. * root - 1.) - root) / (root - 1.)
+    mass_heavy = 1.56 * (1. - 1. / (1. + 0.52 * log_speed))
+    capture_heavy = 0.22 * (1. + 3.58 / (1. + 0.23 * log_speed))
+    light_transition = np.sqrt(4. / np.pi *
+        np.log(1. - 2. * mass_transition / (1. + mass_transition)**2) / np.log(velocity_ratio))
+    mass_ratio = 5. / 16.
+    assert mass_transition < mass_ratio < mass_heavy
+    expected = light_transition + (mass_ratio - mass_transition) * (capture_heavy - light_transition) / (mass_heavy - mass_transition)
+
+    result = model.calculate(JUPITER_RADIUS_M, JUPITER_MASS_KG, 0.4, speed_m_s,
+                             5., 1e-30, scale_from_nucleon=False)
+    assert result.regime == 'asymptotic-multiscatter'
+    assert result.reflection_fraction == pytest.approx(expected, rel=1e-12)
+    assert result.rate_per_second / result.geometric_rate_per_second == pytest.approx(expected, rel=1e-12)
 
 
 def test_heavy_asymptotic_capture_reaches_reflection_limited_rate():

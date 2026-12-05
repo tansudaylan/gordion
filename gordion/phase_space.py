@@ -7,8 +7,12 @@ from math import pi
 
 import numpy as np
 
+from tdpy.angles import unit_circle_ordinate
+from tdpy.numerics import arithmetic_midpoint, has_masked_or_complex_values, quadrature_pair
+from tdpy.statistics import maxwellian_component_dispersion, normalize_by_sum, sum_of_squares
+
 from .bodies import CelestialBody
-from .capture import G, GEV_TO_KG, NuclearSpecies, _nucleus_cross_section
+from .capture import G, GEV_TO_KG, NuclearSpecies, _nucleus_cross_section, reference_nucleon_mass_gev
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ class PhaseSpaceEnsemble:
     weight: np.ndarray
 
     def __post_init__(self) -> None:
-        if any(np.ma.is_masked(values) or np.iscomplexobj(values)
+        if any(has_masked_or_complex_values(values)
                for values in (self.position_m, self.velocity_m_s, self.weight)):
             raise ValueError("phase-space coordinates and weights must be unmasked real values")
         position = np.asarray(self.position_m, dtype=float)
@@ -80,7 +84,7 @@ class TransportResult:
 
 def _sample_halo_velocity(halo: HaloModel, number: int,
                           rng: np.random.Generator) -> np.ndarray:
-    sigma = halo.speed_scale_m_s / np.sqrt(2.0)
+    sigma = maxwellian_component_dispersion(halo.speed_scale_m_s)
     body_velocity = np.asarray(halo.body_velocity_m_s, dtype=float)
     accepted: list[np.ndarray] = []
     remaining = number
@@ -122,12 +126,12 @@ def sample_unbound_phase_space(body: CelestialBody, number: int,
     position = radius[:, None] * direction
     asymptotic_velocity = _sample_halo_velocity(halo, number, rng)
     asymptotic_speed = np.linalg.norm(asymptotic_velocity, axis=1)
-    local_speed = np.sqrt(asymptotic_speed**2 + body.escape_speed_m_s(radius)**2)
+    local_speed = quadrature_pair(asymptotic_speed, body.escape_speed_m_s(radius))
     velocity_direction = asymptotic_velocity / asymptotic_speed[:, None]
     local_velocity = local_speed[:, None] * velocity_direction
     weights = local_speed / asymptotic_speed
     if sanity_checks:
-        specific_energy = 0.5 * np.sum(local_velocity**2, axis=1) + body.potential_j_kg(radius)
+        specific_energy = 0.5 * sum_of_squares(local_velocity, axis=1) + body.potential_j_kg(radius)
         if np.any(specific_energy < -1e-8 * np.max(local_speed**2)):
             raise RuntimeError("unbound halo samples have negative specific energy")
     return PhaseSpaceEnsemble(position, local_velocity, weights)
@@ -160,7 +164,7 @@ def sample_surface_inflow(body: CelestialBody, number: int,
     velocity_infinity = _sample_halo_velocity(halo, number, rng)
     speed_infinity = np.linalg.norm(velocity_infinity, axis=1)
     vesc = body.escape_speed_m_s(body.radius_m)
-    speed_surface = np.sqrt(speed_infinity**2 + vesc**2)
+    speed_surface = quadrature_pair(speed_infinity, vesc)
     bmax = body.radius_m * np.sqrt(1.0 + (vesc / speed_infinity) ** 2)
     impact = bmax * np.sqrt(rng.random(number))
     sin_angle = np.clip(impact * speed_infinity / (body.radius_m * speed_surface), 0.0, 1.0)
@@ -169,7 +173,7 @@ def sample_surface_inflow(body: CelestialBody, number: int,
     velocity = np.empty((number, 3))
     for index in range(number):
         transverse = _unit_perpendicular(incoming_direction[index], rng)
-        cos_angle = np.sqrt(1.0 - sin_angle[index] ** 2)
+        cos_angle = unit_circle_ordinate(sin_angle[index])
         radial_direction = -cos_angle * incoming_direction[index] + sin_angle[index] * transverse
         position[index] = body.radius_m * radial_direction
         velocity[index] = speed_surface[index] * incoming_direction[index]
@@ -220,7 +224,7 @@ def simulate_capture_trajectories(
     sigma_cm2: float,
     halo: HaloModel = HaloModel(),
     *,
-    nucleon_mass_gev: float = 0.94,
+    nucleon_mass_gev: float = reference_nucleon_mass_gev(),
     scale_from_nucleon: bool = True,
     step_fraction: float = 0.02,
     max_steps: int = 5000,
@@ -268,7 +272,7 @@ def simulate_capture_trajectories(
             acceleration = _acceleration(body, position)
             half_velocity = velocity + 0.5 * dt * acceleration
             next_position = position + dt * half_velocity
-            midpoint = 0.5 * (position + next_position)
+            midpoint = arithmetic_midpoint(position, next_position)
             midpoint_radius = np.linalg.norm(midpoint)
             scattered = False
             if midpoint_radius < body.radius_m:
@@ -284,7 +288,7 @@ def simulate_capture_trajectories(
                 optical_step = float(species_opacity.sum() * path_length)
                 if rng.random() < -np.expm1(-min(optical_step, 700.0)):
                     target_index = int(rng.choice(len(layer.composition),
-                                                  p=species_opacity / species_opacity.sum()))
+                                                  p=normalize_by_sum(species_opacity)))
                     initial_scatter_velocity = half_velocity.copy()
                     target_species = layer.composition[target_index]
                     velocity = _scatter_velocity(
